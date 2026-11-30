@@ -16,10 +16,30 @@ class Settings(BaseSettings):
     # which is fine for local runs and tests but not for more than one server.
     redis_url: str = ""
 
-    # Rate limits per client IP, in the `limits` notation ("20/minute", "1000/day").
-    rate_limit_create: str = "20/minute"
+    # Rate limits in the `limits` notation ("20/minute", "1000/day"). Anonymous visitors are
+    # counted per IP; signed-in users per account.
+    rate_limit_create: str = "10/minute"
+    rate_limit_create_user: str = "60/minute"
     rate_limit_manage: str = "60/minute"
     rate_limit_qr: str = "60/minute"
+
+    # Links made without signing in stop redirecting after this many days unless claimed.
+    anonymous_link_days: int = 30
+
+    # Signs the short-lived OAuth state cookie. Set a long random value in production
+    # (render.yaml generates one); empty means a new random key on every start.
+    secret_key: str = ""
+
+    # GitHub OAuth app (github.com/settings/developers). Sign-in is off while these are empty.
+    github_client_id: str = ""
+    github_client_secret: str = ""
+
+    # How long a sign-in lasts.
+    session_days: int = 30
+
+    # Other origins allowed to send cookie-authenticated writes, comma-separated, e.g. the
+    # Phase 3 frontend: https://scissor.vercel.app
+    trusted_origins: str = ""
 
     # Seconds a code-to-URL mapping stays in the redirect cache.
     redirect_cache_ttl: int = 86400
@@ -51,6 +71,14 @@ class Settings(BaseSettings):
     @property
     def public_host_set(self) -> set[str]:
         return {h.strip().lower() for h in self.public_hosts.split(",") if h.strip()}
+
+    @property
+    def trusted_origin_set(self) -> set[str]:
+        return {o.strip().rstrip("/").lower() for o in self.trusted_origins.split(",") if o.strip()}
+
+    @property
+    def github_sign_in_enabled(self) -> bool:
+        return bool(self.github_client_id and self.github_client_secret)
 
 
 @lru_cache

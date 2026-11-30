@@ -12,6 +12,12 @@ from redis.asyncio import Redis
 class CachedLink:
     id: int
     url: str
+    # Unix time the link stops redirecting, if it expires; disabled links never redirect.
+    expires_at: float | None = None
+    disabled: bool = False
+
+    def is_gone(self, now: float) -> bool:
+        return self.disabled or (self.expires_at is not None and self.expires_at <= now)
 
 
 class LinkCache(Protocol):
@@ -36,10 +42,23 @@ class RedisLinkCache:
         if raw is None:
             return None
         data = json.loads(raw)
-        return CachedLink(id=int(data["id"]), url=str(data["url"]))
+        expires_at = data.get("expires_at")
+        return CachedLink(
+            id=int(data["id"]),
+            url=str(data["url"]),
+            expires_at=float(expires_at) if expires_at is not None else None,
+            disabled=bool(data.get("disabled", False)),
+        )
 
     async def set(self, code: str, link: CachedLink) -> None:
-        payload = json.dumps({"id": link.id, "url": link.url})
+        payload = json.dumps(
+            {
+                "id": link.id,
+                "url": link.url,
+                "expires_at": link.expires_at,
+                "disabled": link.disabled,
+            }
+        )
         await self._redis.set(_key(code), payload, ex=self._ttl)
 
     async def delete(self, code: str) -> None:
