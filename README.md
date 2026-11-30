@@ -1,14 +1,17 @@
 # Scissor
 
-A small URL shortener built with FastAPI, SQLAlchemy and server-rendered Jinja2 pages.
+A small URL shortener: a FastAPI app with a JSON API, and a Next.js frontend that it serves as a
+static export, all from one domain.
 
 ## What it does
 
 - Shortens a URL to a random 6-character code, or to a custom link you choose
 - Redirects short links and counts every click
-- Shows per-link analytics: total clicks and when each click happened (in UTC)
-- Generates a QR code for any URL, including the short link it just made (PNG or SVG)
+- Shows clicks per day for each link over the last 30 days (UTC)
+- Generates a QR code for every short link (PNG or SVG)
 - Sign in with GitHub to keep your links in one place; anonymous links expire after 30 days
+  unless you claim them with their edit key
+- Edit a link's destination, pause it, or give it an end date
 - A JSON API (`/api/v1`) to create, list, look up, edit, disable and delete links and read their stats
 - Refuses unsafe destinations, rate-limits by IP, and serves redirects from a Redis cache
 
@@ -26,13 +29,18 @@ http://127.0.0.1:8000/docs.
 
 ## Run it locally
 
-Requires Python 3.10 or later and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.10 or later, [uv](https://docs.astral.sh/uv/), and Node.js 22 for the frontend.
 
 ```bash
 uv sync
 uv run alembic upgrade head
+(cd web && npm ci && npm run build)   # the pages; FastAPI serves web/out
 uv run uvicorn app.main:app --reload
 ```
+
+To work on the frontend, keep uvicorn running and start Next's dev server instead of building:
+`cd web && npm run dev`, then open http://localhost:3000. It proxies `/api`, `/auth` and `/login`
+to the app on port 8000.
 
 Data is stored in SQLite by default (`scissors.sqlite` in the working directory). Settings come
 from environment variables or a `.env` file; see `.env.example`.
@@ -51,7 +59,8 @@ from environment variables or a `.env` file; see `.env.example`.
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | empty | GitHub OAuth app; sign-in is off until both are set |
 | `SECRET_KEY` | random per start | Signs the sign-in state cookie; set it in production |
 | `SESSION_DAYS` | `30` | How long a sign-in lasts |
-| `TRUSTED_ORIGINS` | empty | Other origins (e.g. the frontend) allowed to send signed-in writes |
+| `TRUSTED_ORIGINS` | empty | Other origins allowed to send signed-in writes (the frontend shares the app's origin) |
+| `WEB_DIR` | `web/out` | The frontend's static export |
 
 ### Signing in with GitHub
 
@@ -120,19 +129,24 @@ nothing in the original `docs/openapi-v1.0.json` was removed or changed.
 
 ## Pages
 
+The pages are the static export of the Next.js app in `web/` (TypeScript, Tailwind and Radix
+components, with an API client generated from `docs/openapi-v1.json`). FastAPI decides which
+file answers which address, and with what status code.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/` | Landing page |
-| GET | `/url` | Form to shorten a URL |
-| POST | `/shorten` | Create a short link (`long_url`, optional `custom_url`) and show its edit key |
-| GET | `/login`, `/account` | Sign in with GitHub; your links |
+| GET | `/` | Shorten a link; shows its QR code and, without an account, its edit key |
+| GET | `/links` | Your links: search, sort, copy, disable, delete, and claim links made before signing in |
+| GET | `/links/{code}` | One link: clicks per day, destination, on/off switch, expiry, QR code, delete. Its owner, or anyone with its edit key |
+| GET | `/login` | Sign in with GitHub |
 | POST | `/auth/logout` | Sign out |
-| GET | `/analytics/{code}` | Clicks for one link (only its owner, for owned links) |
-| GET | `/qrcode?url=...` | QR code PNG for a URL |
-| GET, HEAD | `/{code}` | 302 redirect to the destination (`HEAD` isn't counted as a click); 410 once expired or disabled |
+| GET, HEAD | `/{code}` | 302 redirect to the destination (`HEAD` isn't counted as a click); a 410 page once expired or disabled, a 404 page for unknown codes |
+
+`/account` and `/analytics/{code}` from earlier versions redirect to `/links` and
+`/links/{code}`.
 
 Custom links must be 3 to 32 letters, digits, hyphens or underscores, and can't reuse a name
-the app already serves (such as `api` or `analytics`).
+the app already serves (such as `api` or `links`).
 
 ## Development
 
@@ -140,17 +154,30 @@ the app already serves (such as `api` or `analytics`).
 uv sync
 uv run pre-commit install   # ruff, mypy and file checks on every commit
 uv run pytest
+
+cd web
+npm ci
+npm run lint && npm run typecheck && npm run build
+npm run test:e2e          # Playwright; set CHROME_PATH to use an installed Chrome
+npx lhci autorun          # Lighthouse
 ```
+
+After a compatible API change, regenerate the spec and the frontend's types:
+`uv run python scripts/export_openapi.py && (cd web && npm run api:types)`.
 
 The tests build their database with the migrations, so they also check that migrations and
 models agree. Set `TEST_DATABASE_URL` to run them against Postgres. CI runs lint, format and
 strict type checks, the tests on Python 3.10 and 3.12 with SQLite, and the tests on Postgres 16
-with Redis (also set `TEST_REDIS_URL` to run those locally), failing under 90% coverage.
+with Redis (also set `TEST_REDIS_URL` to run those locally), failing under 90% coverage. For the
+frontend it lints, type-checks and builds; checks the generated API types match the spec; runs
+Playwright on desktop and phone sizes against the real app (`scripts/e2e_server.py`), with axe
+accessibility checks on every page; and fails if Lighthouse scores any category below 95.
 
 ## Limitations
 
 - GitHub is the only way to sign in for now.
-- Analytics pages for anonymous links are reachable by anyone who knows the code.
+- Anyone can see a link's destination by its code (that is what a short link is for); its clicks
+  and settings need its owner's session or its edit key.
 - Expired anonymous links stay in the database; a clean-up job comes later.
 
 ## License

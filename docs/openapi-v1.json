@@ -360,8 +360,20 @@
             ],
             "title": "Avatar Url"
           },
+          "clicks_last_30_days": {
+            "default": 0,
+            "description": "Clicks on all your links over the last 30 UTC days, today included.",
+            "title": "Clicks Last 30 Days",
+            "type": "integer"
+          },
           "id": {
             "title": "Id",
+            "type": "integer"
+          },
+          "link_count": {
+            "default": 0,
+            "description": "How many links you own.",
+            "title": "Link Count",
             "type": "integer"
           },
           "login": {
@@ -476,7 +488,7 @@
     "description": "Create a link with `POST /api/v1/links`. Signed in (with GitHub, at `/login`), the link is yours: list, edit and delete your links with your session. Every link also gets an `edit_key`, shown once: send it as `Authorization: Bearer <edit_key>` to manage that link without signing in. Errors always look like `{\"error\": {\"code\": ..., \"message\": ...}}`.",
     "summary": "Short links with click stats and QR codes.",
     "title": "Scissor",
-    "version": "1.1.0"
+    "version": "1.2.0"
   },
   "openapi": "3.1.0",
   "paths": {

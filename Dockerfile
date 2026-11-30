@@ -1,3 +1,12 @@
+# 1. The frontend: a static export of the Next.js app in web/.
+FROM node:22-slim AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web ./
+RUN npm run build
+
+# 2. The app, which serves the API, the redirects and that export.
 FROM python:3.12-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/uv
@@ -17,6 +26,7 @@ RUN uv sync --locked --no-dev --no-install-project
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY app ./app
+COPY --from=web /web/out ./web/out
 COPY docker-entrypoint.sh ./
 
 RUN useradd --create-home scissor

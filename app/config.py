@@ -37,9 +37,13 @@ class Settings(BaseSettings):
     # How long a sign-in lasts.
     session_days: int = 30
 
-    # Other origins allowed to send cookie-authenticated writes, comma-separated, e.g. the
-    # Phase 3 frontend: https://scissor.vercel.app
+    # Other origins allowed to send cookie-authenticated writes, comma-separated. The
+    # frontend is served from this app's own origin, so this is usually empty.
     trusted_origins: str = ""
+
+    # The frontend's static export (`npm run build` in web/). Empty means web/out in the repo,
+    # which is also where the Docker image puts it.
+    web_dir: str = ""
 
     # Seconds a code-to-URL mapping stays in the redirect cache.
     redirect_cache_ttl: int = 86400

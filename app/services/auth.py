@@ -45,7 +45,7 @@ def safe_next(path: str | None) -> str:
     """Only same-site paths: '/account' is fine, '//evil.example' and 'https://...' aren't."""
     if path and path.startswith("/") and not path.startswith("//") and "\\" not in path:
         return path
-    return "/account"
+    return "/links"
 
 
 # -- OAuth state ------------------------------------------------------------------------

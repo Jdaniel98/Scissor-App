@@ -146,14 +146,14 @@ def test_update_checks_the_new_destination(client):
 
 
 def test_delete_removes_link_clicks_and_cache(client, sync_engine):
-    key = create(client, code="gone").json()["edit_key"]
-    client.get("/gone")  # a click, and a cache entry
+    key = create(client, code="bye").json()["edit_key"]
+    client.get("/bye")  # a click, and a cache entry
 
-    assert_error(client.delete("/api/v1/links/gone"), 401, "edit_key_required")
-    assert client.delete("/api/v1/links/gone", headers=auth(key)).status_code == 204
+    assert_error(client.delete("/api/v1/links/bye"), 401, "edit_key_required")
+    assert client.delete("/api/v1/links/bye", headers=auth(key)).status_code == 204
 
-    assert client.get("/gone").status_code == 404
-    assert_error(client.get("/api/v1/links/gone"), 404, "not_found")
+    assert client.get("/bye").status_code == 404
+    assert_error(client.get("/api/v1/links/bye"), 404, "not_found")
     with Session(sync_engine) as db:
         assert db.scalar(select(func.count()).select_from(Click)) == 0
 
@@ -223,13 +223,10 @@ def test_create_is_rate_limited(client, monkeypatch):
     assert_error(response, 429, "rate_limited")
     assert int(response.headers["Retry-After"]) >= 1
 
-    # The HTML form shares the same budget.
-    assert client.post("/shorten", data={"long_url": "https://example.com"}).status_code == 429
-
 
 def test_qr_is_rate_limited(client, monkeypatch):
     monkeypatch.setattr(get_settings(), "rate_limit_qr", "2/minute")
     create(client, code="qrs")
     assert client.get("/api/v1/links/qrs/qr").status_code == 200
-    assert client.get("/qrcode", params={"url": "https://example.com"}).status_code == 200
+    assert client.get("/api/v1/links/qrs/qr", params={"format": "svg"}).status_code == 200
     assert_error(client.get("/api/v1/links/qrs/qr"), 429, "rate_limited")
