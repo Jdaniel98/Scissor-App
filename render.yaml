@@ -24,6 +24,14 @@ services:
           name: scissor-kv
           type: keyvalue
           property: connectionString
+      # Signs the short-lived sign-in state cookie; Render generates it once.
+      - key: SECRET_KEY
+        generateValue: true
+      # From the GitHub OAuth app; Render asks for these in the dashboard.
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
 
   - type: keyvalue
     name: scissor-kv

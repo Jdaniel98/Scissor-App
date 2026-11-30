@@ -18,11 +18,31 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["REDIS_URL"] = TEST_REDIS_URL
 # Generous limits so ordinary tests never trip them; rate-limit tests lower them.
 os.environ["RATE_LIMIT_CREATE"] = "1000/minute"
+os.environ["RATE_LIMIT_CREATE_USER"] = "1000/minute"
 os.environ["RATE_LIMIT_MANAGE"] = "1000/minute"
 os.environ["RATE_LIMIT_QR"] = "1000/minute"
+os.environ["GITHUB_CLIENT_ID"] = "test-client-id"
+os.environ["GITHUB_CLIENT_SECRET"] = "test-client-secret"
+os.environ["SECRET_KEY"] = "test-secret-key"
 
 from app.config import get_settings  # noqa: E402
 from app.main import app  # noqa: E402
+from app.services.auth import SESSION_COOKIE, GitHubProfile, SignInFailed  # noqa: E402
+
+
+class FakeGitHub:
+    """Stands in for GitHub. A code like "user-42-octocat" signs in GitHub user 42."""
+
+    async def fetch_profile(self, code: str, redirect_uri: str) -> GitHubProfile:
+        if not code.startswith("user-"):
+            raise SignInFailed("GitHub didn't accept the sign-in; please try again")
+        _, github_id, login = code.split("-", 2)
+        return GitHubProfile(
+            id=int(github_id),
+            login=login,
+            name=login.title(),
+            avatar_url=f"https://avatars.example/{github_id}",
+        )
 
 
 def alembic_config() -> Config:
@@ -55,7 +75,34 @@ def client(migrated_db: Config) -> Iterator[TestClient]:
         # Redis outlives a test; start every test with an empty cache and fresh limits.
         test_client.portal.call(app.state.cache.clear)  # type: ignore[union-attr]
         test_client.portal.call(app.state.limiter.reset)  # type: ignore[union-attr]
+        app.state.github = FakeGitHub()
         yield test_client
+
+
+def sign_in(client: TestClient, github_id: int, login: str) -> str:
+    """Go through the GitHub sign-in flow; return the session token and sign the client out.
+
+    Use `as_user(client, token)` to act as that user, `as_user(client, None)` for anonymous.
+    """
+    client.cookies.clear()
+    start = client.get("/auth/github/login", params={"next": "/account"})
+    assert start.status_code == 303, start.text
+    state = start.headers["location"].split("state=")[1].split("&")[0]
+    done = client.get(
+        "/auth/github/callback", params={"code": f"user-{github_id}-{login}", "state": state}
+    )
+    assert done.status_code == 303, done.text
+    token = client.cookies.get(SESSION_COOKIE)
+    assert token
+    client.cookies.clear()
+    return token
+
+
+def as_user(client: TestClient, token: str | None) -> TestClient:
+    client.cookies.clear()
+    if token:
+        client.cookies.set(SESSION_COOKIE, token)
+    return client
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

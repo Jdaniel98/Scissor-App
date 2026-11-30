@@ -8,9 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
 from .database.db import get_session
+from .database.models import User
+from .services.auth import SESSION_COOKIE, AuthService
 from .services.cache import LinkCache
+from .services.errors import SignInRequired
 from .services.links import LinkService
 from .services.ratelimit import RateLimiter
+
+DbSession = Annotated[AsyncSession, Depends(get_session)]
 
 
 def get_cache(request: Request) -> LinkCache:
@@ -30,12 +35,33 @@ def own_hosts(request: Request) -> set[str]:
     return hosts
 
 
+async def current_user(request: Request, session: DbSession) -> User | None:
+    """The signed-in user, from the session cookie, or None. Cached for the request."""
+    if not hasattr(request.state, "user"):
+        token = request.cookies.get(SESSION_COOKIE)
+        request.state.user = await AuthService(session).user_for_token(token)
+    user: User | None = request.state.user
+    return user
+
+
+CurrentUser = Annotated[User | None, Depends(current_user)]
+
+
+async def require_user(user: CurrentUser) -> User:
+    if user is None:
+        raise SignInRequired("Sign in to see your links")
+    return user
+
+
+SignedInUser = Annotated[User, Depends(require_user)]
+
+
 def get_link_service(
     request: Request,
-    session: Annotated[AsyncSession, Depends(get_session)],
+    session: DbSession,
     cache: Annotated[LinkCache, Depends(get_cache)],
 ) -> LinkService:
-    return LinkService(session, cache, own_hosts(request))
+    return LinkService(session, cache, own_hosts(request), get_settings().anonymous_link_days)
 
 
 Links = Annotated[LinkService, Depends(get_link_service)]
@@ -46,11 +72,23 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def rate_limit(scope: str, setting: str) -> Callable[[Request], Awaitable[None]]:
-    """A dependency that counts the request against `setting` (a Settings field name)."""
+def rate_limit(
+    scope: str, setting: str, user_setting: str | None = None
+) -> Callable[..., Awaitable[None]]:
+    """A dependency that counts the request against a Settings rule.
 
-    async def dependency(request: Request) -> None:
-        rule: str = getattr(get_settings(), setting)
-        await get_limiter(request).hit(rule, scope, client_ip(request))
+    Signed-in users are counted per account against `user_setting` (or `setting`), so a
+    shared office IP doesn't throttle everyone; anonymous visitors are counted per IP.
+    """
+
+    async def dependency(request: Request, user: CurrentUser) -> None:
+        settings = get_settings()
+        if user is not None:
+            rule: str = getattr(settings, user_setting or setting)
+            key = f"user:{user.id}"
+        else:
+            rule = getattr(settings, setting)
+            key = f"ip:{client_ip(request)}"
+        await get_limiter(request).hit(rule, scope, key)
 
     return dependency

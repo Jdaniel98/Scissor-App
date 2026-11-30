@@ -5,22 +5,28 @@ import hmac
 import re
 import secrets
 import string
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from enum import Enum
+from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import asc, delete, desc, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..database.models import URL, Click
+from ..database.models import URL, Click, User
 from .cache import CachedLink, LinkCache
 from .errors import (
+    AlreadyOwned,
     CodeTaken,
     EditKeyInvalid,
     EditKeyRequired,
     InvalidCode,
+    InvalidExpiry,
     LinkNotFound,
     NoFreeCode,
+    NotOwner,
 )
 from .policy import check_destination
 
@@ -34,20 +40,38 @@ CUSTOM_CODE_PATTERN = re.compile(r"[A-Za-z0-9_-]{3,32}")
 
 # Paths the app serves itself; a short link with one of these names could never be reached
 RESERVED_CODES = {
+    "account",
+    "analytics",
     "api",
+    "auth",
+    "docs",
+    "download-qrcode",
+    "favicon.ico",
+    "login",
+    "logout",
+    "openapi.json",
+    "qrcode",
+    "redoc",
+    "robots.txt",
+    "shorten",
+    "static",
     "url",
     "urls",
-    "shorten",
-    "qrcode",
-    "download-qrcode",
-    "analytics",
-    "static",
-    "docs",
-    "redoc",
-    "openapi.json",
-    "favicon.ico",
-    "robots.txt",
 }
+
+
+class _Unset(Enum):
+    UNSET = "unset"
+
+
+UNSET = _Unset.UNSET
+
+
+class LinkSort(str, Enum):
+    newest = "-created_at"
+    oldest = "created_at"
+    most_clicked = "-clicks"
+    least_clicked = "clicks"
 
 
 def generate_code() -> str:
@@ -65,6 +89,22 @@ def new_edit_key() -> str:
 def hash_edit_key(key: str) -> str:
     # Keys are 192 random bits, so a fast hash is enough; nothing here can be brute-forced.
     return hashlib.sha256(key.encode()).hexdigest()
+
+
+def utc(value: datetime) -> datetime:
+    """SQLite returns naive datetimes, which are already UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def is_gone(link: URL, at: datetime | None = None) -> bool:
+    at = at or now_utc()
+    return link.disabled or (link.expires_at is not None and utc(link.expires_at) <= at)
 
 
 @dataclass(frozen=True)
@@ -87,18 +127,39 @@ class LinkStats:
     daily: list[DailyClicks]
 
 
+@dataclass(frozen=True)
+class LinkPage:
+    items: list[URL]
+    total: int
+
+
 class LinkService:
-    def __init__(self, session: AsyncSession, cache: LinkCache, own_hosts: set[str]) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        cache: LinkCache,
+        own_hosts: set[str],
+        anonymous_link_days: int = 30,
+    ) -> None:
         self.session = session
         self.cache = cache
         self.own_hosts = own_hosts
+        self.anonymous_link_days = anonymous_link_days
 
     # -- create -------------------------------------------------------------------------
 
-    async def create(self, url: str, custom_code: str | None = None) -> CreatedLink:
+    async def create(
+        self, url: str, custom_code: str | None = None, owner: User | None = None
+    ) -> CreatedLink:
+        """Create a link. Every link gets an edit key; links made without signing in expire."""
         destination = check_destination(url, self.own_hosts)
         edit_key = new_edit_key()
-        key_hash = hash_edit_key(edit_key)
+        fields: dict[str, Any] = {
+            "long_url": destination,
+            "edit_key_hash": hash_edit_key(edit_key),
+            "owner_id": owner.id if owner else None,
+            "expires_at": None if owner else now_utc() + timedelta(days=self.anonymous_link_days),
+        }
 
         custom_code = (custom_code or "").strip()
         if custom_code:
@@ -107,24 +168,24 @@ class LinkService:
                     "Custom link must be 3-32 letters, digits, hyphens or underscores, "
                     "and not a reserved name"
                 )
-            link = await self._insert(destination, custom_code, key_hash)
+            link = await self._insert(custom_code, fields)
             if link is None:
                 raise CodeTaken("Custom link already in use")
             return CreatedLink(link, edit_key)
 
         for _ in range(MAX_CODE_ATTEMPTS):
-            link = await self._insert(destination, generate_code(), key_hash)
+            link = await self._insert(generate_code(), fields)
             if link is not None:
                 return CreatedLink(link, edit_key)
         raise NoFreeCode("Could not generate a free short link; try again")
 
-    async def _insert(self, destination: str, code: str, key_hash: str) -> URL | None:
+    async def _insert(self, code: str, fields: Mapping[str, Any]) -> URL | None:
         """Insert a link; None if the code is taken.
 
         The unique constraint on `short_url` decides, so two requests racing for one code
         can't both win and neither gets a 500.
         """
-        link = URL(long_url=destination, short_url=code, clicks=0, edit_key_hash=key_hash)
+        link = URL(short_url=code, clicks=0, disabled=False, **fields)
         self.session.add(link)
         try:
             await self.session.commit()
@@ -142,12 +203,17 @@ class LinkService:
         return link
 
     async def resolve(self, code: str) -> CachedLink:
-        """Where a short code points, from the cache when possible."""
+        """Where a short code points, from the cache when possible. Callers check is_gone."""
         cached = await self.cache.get(code)
         if cached is not None:
             return cached
         link = await self.get(code)
-        cached = CachedLink(id=link.id, url=link.long_url)
+        cached = CachedLink(
+            id=link.id,
+            url=link.long_url,
+            expires_at=utc(link.expires_at).timestamp() if link.expires_at else None,
+            disabled=link.disabled,
+        )
         await self.cache.set(code, cached)
         return cached
 
@@ -160,10 +226,36 @@ class LinkService:
         )
         return list(rows)
 
-    async def stats(self, code: str, edit_key: str | None) -> LinkStats:
-        link = await self.get_for_owner(code, edit_key)
-        since = datetime.now(timezone.utc) - timedelta(days=STATS_DAYS - 1)
-        start_day = since.date()
+    async def list_for(
+        self,
+        user: User,
+        query: str | None = None,
+        sort: LinkSort = LinkSort.newest,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> LinkPage:
+        """A user's own links, never anyone else's."""
+        conditions = [URL.owner_id == user.id]
+        if query:
+            pattern = f"%{query.strip().lower()}%"
+            conditions.append(
+                or_(func.lower(URL.short_url).like(pattern), func.lower(URL.long_url).like(pattern))
+            )
+        order = {
+            LinkSort.newest: (desc(URL.created_at), desc(URL.id)),
+            LinkSort.oldest: (asc(URL.created_at), asc(URL.id)),
+            LinkSort.most_clicked: (desc(URL.clicks), desc(URL.id)),
+            LinkSort.least_clicked: (asc(URL.clicks), asc(URL.id)),
+        }[sort]
+        total = await self.session.scalar(select(func.count()).select_from(URL).where(*conditions))
+        rows = await self.session.scalars(
+            select(URL).where(*conditions).order_by(*order).limit(limit).offset(offset)
+        )
+        return LinkPage(items=list(rows), total=total or 0)
+
+    async def stats(self, code: str, user: User | None, edit_key: str | None) -> LinkStats:
+        link = await self.get_managed(code, user, edit_key)
+        start_day = (now_utc() - timedelta(days=STATS_DAYS - 1)).date()
 
         stamps = await self.session.scalars(
             select(Click.created_at).where(
@@ -175,7 +267,7 @@ class LinkService:
         for stamp in stamps:
             if stamp is None:
                 continue
-            day = _as_utc(stamp).date()
+            day = utc(stamp).date()
             per_day[day] = per_day.get(day, 0) + 1
 
         last_clicked_at = await self.session.scalar(
@@ -188,31 +280,73 @@ class LinkService:
         return LinkStats(
             link=link,
             total_clicks=link.clicks or 0,
-            last_clicked_at=_as_utc(last_clicked_at) if last_clicked_at else None,
+            last_clicked_at=utc(last_clicked_at) if last_clicked_at else None,
             daily=daily,
         )
 
-    # -- owner actions ------------------------------------------------------------------
+    # -- managing a link ----------------------------------------------------------------
 
-    async def get_for_owner(self, code: str, edit_key: str | None) -> URL:
+    async def get_managed(self, code: str, user: User | None, edit_key: str | None) -> URL:
+        """The link, if this caller may manage it: its owner, or anyone with its edit key."""
         link = await self.get(code)
-        if not edit_key:
-            raise EditKeyRequired("This needs the link's edit key")
-        if link.edit_key_hash is None or not hmac.compare_digest(
-            link.edit_key_hash, hash_edit_key(edit_key)
-        ):
+        if user is not None and link.owner_id == user.id:
+            return link
+        if edit_key:
+            if link.edit_key_hash is not None and hmac.compare_digest(
+                link.edit_key_hash, hash_edit_key(edit_key)
+            ):
+                return link
             raise EditKeyInvalid("Edit key doesn't match this link")
-        return link
+        if user is not None:
+            raise NotOwner("This link belongs to someone else")
+        raise EditKeyRequired("Sign in as the link's owner or send its edit key")
 
-    async def update_destination(self, code: str, edit_key: str | None, url: str) -> URL:
-        link = await self.get_for_owner(code, edit_key)
-        link.long_url = check_destination(url, self.own_hosts)
+    async def update(
+        self,
+        code: str,
+        user: User | None,
+        edit_key: str | None,
+        *,
+        url: str | None = None,
+        disabled: bool | None = None,
+        expires_at: datetime | _Unset | None = UNSET,
+    ) -> URL:
+        link = await self.get_managed(code, user, edit_key)
+        if url is not None:
+            link.long_url = check_destination(url, self.own_hosts)
+        if disabled is not None:
+            link.disabled = disabled
+        if expires_at is not UNSET:
+            if expires_at is not None:
+                expires_at = utc(expires_at)
+                if expires_at <= now_utc():
+                    raise InvalidExpiry("Expiry must be in the future")
+            link.expires_at = expires_at
         await self.session.commit()
         await self.cache.delete(code)
         return link
 
-    async def delete(self, code: str, edit_key: str | None) -> None:
-        link = await self.get_for_owner(code, edit_key)
+    async def claim(self, code: str, user: User, edit_key: str | None) -> URL:
+        """Move a link into `user`'s account. Owned links don't expire unless asked to."""
+        link = await self.get(code)
+        if link.owner_id == user.id:
+            return link
+        if link.owner_id is not None:
+            raise AlreadyOwned("This link already belongs to an account")
+        if not edit_key:
+            raise EditKeyRequired("Send the link's edit key to claim it")
+        if link.edit_key_hash is None or not hmac.compare_digest(
+            link.edit_key_hash, hash_edit_key(edit_key)
+        ):
+            raise EditKeyInvalid("Edit key doesn't match this link")
+        link.owner_id = user.id
+        link.expires_at = None
+        await self.session.commit()
+        await self.cache.delete(code)
+        return link
+
+    async def delete(self, code: str, user: User | None, edit_key: str | None) -> None:
+        link = await self.get_managed(code, user, edit_key)
         await self.session.execute(delete(Click).where(Click.url_id == link.id))
         await self.session.delete(link)
         await self.session.commit()
@@ -227,10 +361,3 @@ class LinkService:
         )
         self.session.add(Click(url_id=link_id))
         await self.session.commit()
-
-
-def _as_utc(value: datetime) -> datetime:
-    """SQLite returns naive datetimes, which are already UTC."""
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)

@@ -22,9 +22,15 @@
         &middot; <a href="/analytics/{{ short_url }}">Analytics</a>
         &middot; <a href="/url">Shorten another</a>
     </p>
+    {% if user %}
+    <p>Saved to <a href="/account">your links</a>. It won't expire unless you set an expiry.</p>
+    {% else %}
+    <p>This link stops working on {{ expires_at | utc }} unless you
+        <a href="/login?next=/account">sign in</a> and claim it with the key below.</p>
+    {% endif %}
     <h2>Your edit key</h2>
     <p>Save this now: it is shown only once. You need it to change, delete or see stats for
-        this link through the API.</p>
+        this link through the API{% if not user %}, or to claim it into an account{% endif %}.</p>
     <p><code>{{ edit_key }}</code></p>
 </body>
 </html>

@@ -33,6 +33,30 @@ class EditKeyRequired(ServiceError):
     code = "edit_key_required"
 
 
+class SignInRequired(ServiceError):
+    status_code = 401
+    code = "sign_in_required"
+
+
+class NotOwner(ServiceError):
+    status_code = 403
+    code = "forbidden"
+
+
+class AlreadyOwned(ServiceError):
+    status_code = 409
+    code = "already_owned"
+
+
+class LinkGone(ServiceError):
+    status_code = 410
+    code = "link_gone"
+
+
+class InvalidExpiry(ServiceError):
+    code = "invalid_expiry"
+
+
 class EditKeyInvalid(ServiceError):
     status_code = 403
     code = "edit_key_invalid"
