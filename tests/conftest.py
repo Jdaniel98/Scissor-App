@@ -24,6 +24,8 @@ os.environ["RATE_LIMIT_QR"] = "1000/minute"
 os.environ["GITHUB_CLIENT_ID"] = "test-client-id"
 os.environ["GITHUB_CLIENT_SECRET"] = "test-client-secret"
 os.environ["SECRET_KEY"] = "test-secret-key"
+# A stand-in for the frontend's static export, so these tests don't need a Node build.
+os.environ["WEB_DIR"] = str(ROOT / "tests" / "web")
 
 from app.config import get_settings  # noqa: E402
 from app.main import app  # noqa: E402
@@ -85,7 +87,7 @@ def sign_in(client: TestClient, github_id: int, login: str) -> str:
     Use `as_user(client, token)` to act as that user, `as_user(client, None)` for anonymous.
     """
     client.cookies.clear()
-    start = client.get("/auth/github/login", params={"next": "/account"})
+    start = client.get("/auth/github/login", params={"next": "/links"})
     assert start.status_code == 303, start.text
     state = start.headers["location"].split("state=")[1].split("&")[0]
     done = client.get(

@@ -11,3 +11,9 @@ __pycache__
 *.sqlite3
 *.db
 tests
+web/node_modules
+web/.next
+web/out
+web/test-results
+web/playwright-report
+web/.lighthouseci

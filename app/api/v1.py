@@ -118,6 +118,10 @@ class Me(BaseModel):
     login: str = Field(description="GitHub username.")
     name: str | None
     avatar_url: str | None
+    link_count: int = Field(default=0, description="How many links you own.")
+    clicks_last_30_days: int = Field(
+        default=0, description="Clicks on all your links over the last 30 UTC days, today included."
+    )
 
 
 class DayCount(BaseModel):
@@ -167,8 +171,16 @@ def key_of(credentials: HTTPAuthorizationCredentials | None) -> str | None:
     tags=["Account"],
     summary="The signed-in user",
 )
-async def me(user: SignedInUser) -> Me:
-    return Me(id=user.id, login=user.login, name=user.name, avatar_url=user.avatar_url)
+async def me(user: SignedInUser, links: Links) -> Me:
+    summary = await links.summary(user)
+    return Me(
+        id=user.id,
+        login=user.login,
+        name=user.name,
+        avatar_url=user.avatar_url,
+        link_count=summary.links,
+        clicks_last_30_days=summary.recent_clicks,
+    )
 
 
 @router.get(

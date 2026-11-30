@@ -40,12 +40,18 @@ CUSTOM_CODE_PATTERN = re.compile(r"[A-Za-z0-9_-]{3,32}")
 
 # Paths the app serves itself; a short link with one of these names could never be reached
 RESERVED_CODES = {
+    "_next",
+    "_not-found",
+    "404",
     "account",
     "analytics",
     "api",
     "auth",
     "docs",
     "download-qrcode",
+    "gone",
+    "index",
+    "links",
     "favicon.ico",
     "login",
     "logout",
@@ -133,6 +139,12 @@ class LinkPage:
     total: int
 
 
+@dataclass(frozen=True)
+class AccountSummary:
+    links: int
+    recent_clicks: int
+
+
 class LinkService:
     def __init__(
         self,
@@ -217,15 +229,6 @@ class LinkService:
         await self.cache.set(code, cached)
         return cached
 
-    async def recent_clicks(self, link: URL, limit: int = 100) -> list[Click]:
-        rows = await self.session.scalars(
-            select(Click)
-            .where(Click.url_id == link.id)
-            .order_by(Click.created_at.desc())
-            .limit(limit)
-        )
-        return list(rows)
-
     async def list_for(
         self,
         user: User,
@@ -252,6 +255,22 @@ class LinkService:
             select(URL).where(*conditions).order_by(*order).limit(limit).offset(offset)
         )
         return LinkPage(items=list(rows), total=total or 0)
+
+    async def summary(self, user: User) -> AccountSummary:
+        """How many links a user has, and how many clicks they got over the stats window."""
+        start = datetime.combine(
+            (now_utc() - timedelta(days=STATS_DAYS - 1)).date(), datetime.min.time()
+        )
+        links = await self.session.scalar(
+            select(func.count()).select_from(URL).where(URL.owner_id == user.id)
+        )
+        clicks = await self.session.scalar(
+            select(func.count())
+            .select_from(Click)
+            .join(URL, Click.url_id == URL.id)
+            .where(URL.owner_id == user.id, Click.created_at >= start)
+        )
+        return AccountSummary(links=links or 0, recent_clicks=clicks or 0)
 
     async def stats(self, code: str, user: User | None, edit_key: str | None) -> LinkStats:
         link = await self.get_managed(code, user, edit_key)

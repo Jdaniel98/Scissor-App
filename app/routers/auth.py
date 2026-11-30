@@ -1,9 +1,10 @@
 """GitHub sign-in, sign-out, and the session cookie."""
 
 import secrets
+from typing import Literal
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import RedirectResponse, Response
 
 from ..config import get_settings
 from ..deps import DbSession
@@ -20,7 +21,10 @@ from ..services.auth import (
     read_state_cookie,
     safe_next,
 )
-from ..templates import templates
+
+# Readable by the frontend's JavaScript, unlike the session cookie. It carries no secret: it
+# only says "a session cookie was set", so signed-out pages can skip asking /api/v1/me.
+HINT_COOKIE = "scissor_signed_in"
 
 auth_router = APIRouter(tags=["Auth"], include_in_schema=False)
 
@@ -30,14 +34,12 @@ def secure_cookies(request: Request) -> bool:
     return request.url.scheme == "https"
 
 
-def sign_in_error(request: Request, message: str, status_code: int) -> HTMLResponse:
-    enabled = request.app.state.github is not None and get_settings().github_sign_in_enabled
-    return templates.TemplateResponse(
-        request,
-        "account.html",
-        {"user": None, "error": message, "sign_in_enabled": enabled},
-        status_code=status_code,
-    )
+SignInProblem = Literal["unavailable", "cancelled", "failed"]
+
+
+def sign_in_error(problem: SignInProblem) -> RedirectResponse:
+    """Back to the dashboard, which explains what went wrong and offers to try again."""
+    return RedirectResponse(f"/links?signin={problem}", status_code=303)
 
 
 @auth_router.get("/login")
@@ -50,7 +52,7 @@ async def github_login(request: Request, next: str | None = None) -> Response:
     settings = get_settings()
     github: GitHubClient | None = request.app.state.github
     if github is None or not settings.github_sign_in_enabled:
-        return sign_in_error(request, "GitHub sign-in isn't set up on this server yet", 503)
+        return sign_in_error("unavailable")
 
     state = secrets.token_urlsafe(24)
     redirect_uri = str(request.url_for("github_callback"))
@@ -80,9 +82,9 @@ async def github_callback(
 ) -> Response:
     github: GitHubClient | None = request.app.state.github
     if github is None:
-        return sign_in_error(request, "GitHub sign-in isn't set up on this server yet", 503)
+        return sign_in_error("unavailable")
     if error:
-        return sign_in_error(request, "Sign-in was cancelled on GitHub", 400)
+        return sign_in_error("cancelled")
 
     try:
         next_path = read_state_cookie(
@@ -91,8 +93,10 @@ async def github_callback(
         if not code:
             raise SignInFailed("GitHub didn't send a sign-in code; please try again")
         profile = await github.fetch_profile(code, str(request.url_for("github_callback")))
-    except (SignInFailed, SignInUnavailable) as exc:
-        return sign_in_error(request, exc.message, exc.status_code)
+    except SignInUnavailable:
+        return sign_in_error("unavailable")
+    except SignInFailed:
+        return sign_in_error("failed")
 
     auth = AuthService(session)
     user = await auth.upsert_user(profile)
@@ -109,6 +113,14 @@ async def github_callback(
         samesite="lax",
         path="/",
     )
+    response.set_cookie(
+        HINT_COOKIE,
+        "1",
+        max_age=get_settings().session_days * 86400,
+        secure=secure_cookies(request),
+        samesite="lax",
+        path="/",
+    )
     return response
 
 
@@ -117,4 +129,5 @@ async def logout(request: Request, session: DbSession) -> RedirectResponse:
     await AuthService(session).end_session(request.cookies.get(SESSION_COOKIE))
     response = RedirectResponse("/", status_code=303)
     response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(HINT_COOKIE, path="/")
     return response

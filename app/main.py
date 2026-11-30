@@ -1,10 +1,8 @@
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
 
 from .api.errors import install_error_handlers
 from .api.v1 import router as api_v1_router
@@ -16,6 +14,7 @@ from .security import install_origin_check
 from .services.auth import HttpGitHubClient
 from .services.cache import build_cache
 from .services.ratelimit import RateLimiter
+from .web import mount_assets
 
 
 @asynccontextmanager
@@ -38,7 +37,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 # The schema is managed by Alembic: run `alembic upgrade head` before starting the app.
 app = FastAPI(
     title="Scissor",
-    version="1.1.0",
+    version="1.2.0",
     summary="Short links with click stats and QR codes.",
     description=(
         "Create a link with `POST /api/v1/links`. Signed in (with GitHub, at `/login`), "
@@ -52,7 +51,7 @@ app = FastAPI(
 
 install_error_handlers(app)
 install_origin_check(app)
-app.mount("/static", StaticFiles(directory=str(Path(__file__).parent / "static")), name="static")
+mount_assets(app)
 app.include_router(api_v1_router)
 app.include_router(auth_router)
 app.include_router(url_router)

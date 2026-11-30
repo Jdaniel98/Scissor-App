@@ -7,9 +7,10 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database.models import URL, AuthSession, User
+from app.database.models import URL, AuthSession, Click, User
 from app.main import app
 from app.routers import url as url_routes
+from app.routers.auth import HINT_COOKIE
 from tests.conftest import as_user, sign_in
 
 
@@ -32,7 +33,7 @@ def error_code(response):
 
 
 def test_sign_in_with_github(client, sync_engine):
-    start = client.get("/auth/github/login", params={"next": "/account"})
+    start = client.get("/auth/github/login", params={"next": "/links"})
     assert start.status_code == 303
     location = start.headers["location"]
     assert location.startswith("https://github.com/login/oauth/authorize?")
@@ -43,7 +44,7 @@ def test_sign_in_with_github(client, sync_engine):
     as_user(client, token)
     me = client.get("/api/v1/me").json()
     assert me["login"] == "ada" and me["name"] == "Ada"
-    assert "Your links" in client.get("/account").text
+    assert me["link_count"] == 0 and me["clicks_last_30_days"] == 0
 
     with Session(sync_engine) as db:
         user = db.scalars(select(User)).one()
@@ -64,29 +65,34 @@ def test_session_cookie_is_httponly_and_lax(client):
     start = client.get("/auth/github/login")
     state = start.headers["location"].split("state=")[1].split("&")[0]
     done = client.get("/auth/github/callback", params={"code": "user-5-eve", "state": state})
-    cookie = next(c for c in done.headers.get_list("set-cookie") if "scissor_session=" in c)
+    cookies = done.headers.get_list("set-cookie")
+    cookie = next(c for c in cookies if "scissor_session=" in c)
     assert "HttpOnly" in cookie
-    assert "SameSite=lax" in cookie or "samesite=lax" in cookie.lower()
+    assert "samesite=lax" in cookie.lower()
+    # The frontend's "signed in?" hint is readable by scripts, and holds no secret.
+    hint = next(c for c in cookies if f"{HINT_COOKIE}=" in c)
+    assert "HttpOnly" not in hint and f"{HINT_COOKIE}=1;" in hint
 
 
 @pytest.mark.parametrize(
-    ("params", "set_cookie"),
+    ("params", "set_cookie", "problem"),
     [
-        ({"code": "user-1-x", "state": "forged"}, True),  # state doesn't match
-        ({"code": "user-1-x", "state": "anything"}, False),  # no state cookie
-        ({"code": "bad", "state": None}, True),  # GitHub refuses the code
-        ({"error": "access_denied", "state": None}, True),  # user cancelled on GitHub
+        ({"code": "user-1-x", "state": "forged"}, True, "failed"),  # state doesn't match
+        ({"code": "user-1-x", "state": "anything"}, False, "failed"),  # no state cookie
+        ({"code": "bad", "state": None}, True, "failed"),  # GitHub refuses the code
+        ({"error": "access_denied", "state": None}, True, "cancelled"),  # cancelled on GitHub
     ],
 )
-def test_failed_sign_ins_are_refused(client, params, set_cookie):
+def test_failed_sign_ins_are_refused(client, params, set_cookie, problem):
     start = client.get("/auth/github/login")
     state = start.headers["location"].split("state=")[1].split("&")[0]
     if not set_cookie:
         client.cookies.clear()
     params = {k: (state if v is None else v) for k, v in params.items()}
     response = client.get("/auth/github/callback", params=params)
-    assert response.status_code == 400
-    assert 'role="alert"' in response.text
+    # Back to the dashboard, which explains the problem and offers to try again.
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/links?signin={problem}"
     assert client.cookies.get("scissor_session") is None
 
 
@@ -95,22 +101,26 @@ def test_next_only_allows_paths_on_this_site(client):
         start = client.get("/auth/github/login", params={"next": evil})
         state = start.headers["location"].split("state=")[1].split("&")[0]
         done = client.get("/auth/github/callback", params={"code": "user-9-z", "state": state})
-        assert done.headers["location"] == "/account", evil
+        assert done.headers["location"] == "/links", evil
 
 
 def test_sign_in_off_when_not_configured(client):
     app.state.github = None
     response = client.get("/auth/github/login")
-    assert response.status_code == 503
-    assert "set up on this server" in response.text
-    assert "Sign in with GitHub" not in response.text
+    assert response.status_code == 303
+    assert response.headers["location"] == "/links?signin=unavailable"
+    start = client.get("/auth/github/callback", params={"code": "user-1-x", "state": "s"})
+    assert start.headers["location"] == "/links?signin=unavailable"
 
 
 def test_sign_out_ends_the_session(client):
     token = sign_in(client, 7, "grace")
     as_user(client, token)
     assert client.get("/api/v1/me").status_code == 200
-    assert client.post("/auth/logout").status_code == 303
+    out = client.post("/auth/logout")
+    assert out.status_code == 303
+    cleared = " ".join(out.headers.get_list("set-cookie"))
+    assert "scissor_session=" in cleared and f"{HINT_COOKIE}=" in cleared
 
     as_user(client, token)  # the old token no longer works
     assert error_code(client.get("/api/v1/me")) == "sign_in_required"
@@ -146,15 +156,28 @@ def test_anonymous_links_expire_in_30_days(client):
     assert timedelta(days=29, hours=23) < delta <= timedelta(days=30)
 
 
-def test_html_form_saves_to_your_account(client):
-    as_user(client, sign_in(client, 1, "ada"))
-    page = client.post("/shorten", data={"long_url": "https://example.com", "custom_url": "form1"})
-    assert "Saved to" in page.text
-    assert [i["code"] for i in client.get("/api/v1/links").json()["items"]] == ["form1"]
-
+def test_me_counts_links_and_recent_clicks(client, sync_engine):
+    ada = sign_in(client, 1, "ada")
+    as_user(client, ada)
+    create(client, code="one")
+    create(client, code="two")
+    for _ in range(3):
+        client.get("/one")
+    client.get("/two")
     as_user(client, None)
-    page = client.post("/shorten", data={"long_url": "https://example.com", "custom_url": "form2"})
-    assert "stops working on" in page.text
+    create(client, code="not-ada")
+    client.get("/not-ada")
+
+    # An old click falls outside the 30-day window.
+    with Session(sync_engine) as db:
+        link = db.scalars(select(URL).where(URL.short_url == "two")).one()
+        db.add(Click(url_id=link.id, created_at=datetime.now(timezone.utc) - timedelta(days=45)))
+        db.commit()
+
+    as_user(client, ada)
+    me = client.get("/api/v1/me").json()
+    assert me["link_count"] == 2
+    assert me["clicks_last_30_days"] == 4
 
 
 def test_list_search_sort_and_pages(client):
@@ -187,7 +210,6 @@ def test_list_search_sort_and_pages(client):
 def test_listing_needs_sign_in(client):
     as_user(client, None)
     assert error_code(client.get("/api/v1/links")) == "sign_in_required"
-    assert "Sign in with GitHub" in client.get("/account").text
 
 
 # -- claiming ------------------------------------------------------------------------------
@@ -236,7 +258,7 @@ def test_disable_and_enable(client):
     assert off.json()["disabled"] is True
     gone = client.get("/pause")
     assert gone.status_code == 410
-    assert "no longer available" in gone.text
+    assert "fixture:gone" in gone.text
 
     client.patch("/api/v1/links/pause", json={"disabled": False})
     assert client.get("/pause").status_code == 302
@@ -301,8 +323,6 @@ def test_accounts_cannot_see_or_change_each_others_links(client, sync_engine):
         response = client.request(method, path, json=body)
         assert response.status_code == 403 and error_code(response) == "forbidden", path
     assert error_code(client.post("/api/v1/links/ada-link/claim")) == "already_owned"
-    assert client.get("/analytics/ada-link").status_code == 404
-    assert "ada-link" not in client.get("/account").text
     assert client.get("/api/v1/me").json()["login"] == "bob"
 
     # Nobody signed in, without a key:
@@ -311,7 +331,7 @@ def test_accounts_cannot_see_or_change_each_others_links(client, sync_engine):
     assert error_code(client.patch("/api/v1/links/ada-link", json={"disabled": True})) == (
         "edit_key_required"
     )
-    assert client.get("/analytics/ada-link").status_code == 404
+    assert error_code(client.get("/api/v1/links/ada-link/stats")) == "edit_key_required"
 
     # Ada's link is untouched, and still fully hers.
     with Session(sync_engine) as db:
@@ -319,7 +339,6 @@ def test_accounts_cannot_see_or_change_each_others_links(client, sync_engine):
         assert link.long_url == "https://ada.example/secret" and not link.disabled
     as_user(client, ada)
     assert client.get("/api/v1/links/ada-link/stats").json()["total_clicks"] == 1
-    assert client.get("/analytics/ada-link").status_code == 200
     assert client.delete("/api/v1/links/ada-link").status_code == 204
 
     # The edit key is a deliberate second way in: whoever holds it can manage the link.

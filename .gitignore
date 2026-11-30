@@ -166,3 +166,6 @@ cython_debug/
 
 # Redis snapshots from local runs
 dump.rdb
+
+# The frontend's source folder, not a Python build output.
+!web/src/lib/

@@ -2,7 +2,7 @@
 
     {"error": {"code": "invalid_url", "message": "...", "fields": [{"field": ..., "message": ...}]}}
 
-`fields` appears only on validation errors. Pages outside /api keep their own handling.
+`fields` appears only on validation errors. Outside /api, a 404 is the frontend's not-found page.
 """
 
 from typing import Any
@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..services.errors import ServiceError
 from ..services.ratelimit import RateLimited
+from ..web import not_found_page
 
 API_PREFIX = "/api/"
 
@@ -89,6 +90,8 @@ def install_error_handlers(app: FastAPI) -> None:
     async def http_error(request: Request, exc: StarletteHTTPException) -> Response:
         headers = dict(exc.headers) if exc.headers else None
         if not is_api(request):
+            if exc.status_code == 404:
+                return not_found_page()
             return JSONResponse({"detail": exc.detail}, exc.status_code, headers=headers)
         code = STATUS_CODES.get(exc.status_code, "error")
         return error_json(exc.status_code, code, str(exc.detail), headers=headers)
