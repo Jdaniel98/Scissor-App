@@ -138,7 +138,8 @@ def test_signed_in_links_are_owned_and_dont_expire(client):
 def test_anonymous_links_expire_in_30_days(client):
     as_user(client, None)
     body = create(client, code="anon").json()
-    expires = datetime.fromisoformat(body["expires_at"])
+    # Python 3.10's fromisoformat doesn't accept a trailing "Z".
+    expires = datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00"))
     if expires.tzinfo is None:
         expires = expires.replace(tzinfo=timezone.utc)
     delta = expires - datetime.now(timezone.utc)
